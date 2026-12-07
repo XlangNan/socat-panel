@@ -5,7 +5,7 @@
 首次启动会生成管理员账号并在终端打印初始密码 (也可用环境变量 PANEL_USER / PANEL_PASS 指定)。
 """
 import argparse, atexit, hashlib, hmac, ipaddress, json, os, re, secrets
-import shutil, signal, subprocess, threading, time
+import shutil, signal, socket, string, subprocess, threading, time
 from http import cookies
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -30,17 +30,44 @@ def check_pw(pw, rec):
     h = hashlib.pbkdf2_hmac("sha256", pw.encode(), bytes.fromhex(rec["salt"]), 200_000).hex()
     return hmac.compare_digest(h, rec["hash"])
 
+PATH_RE = re.compile(r"^[A-Za-z0-9_-]{4,64}$")
+
+def gen_path():
+    alphabet = string.ascii_lowercase + string.digits
+    return "".join(secrets.choice(alphabet) for _ in range(16))
+
+def local_ip():
+    try:
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        s.connect(("8.8.8.8", 80))          # UDP connect 不会真正发包
+        ip = s.getsockname()[0]
+        s.close()
+        return ip
+    except Exception:
+        return "服务器IP"
+
+def panel_url():
+    host = CFG.get("host", "0.0.0.0")
+    h = local_ip() if host == "0.0.0.0" else host
+    return f"http://{h}:{CFG.get('port', 8080)}/{CFG['path']}/"
+
 def load():
     if os.path.exists(CONF):
         with open(CONF, encoding="utf-8") as f:
             cfg = json.load(f)
         for r in cfg["rules"]:               # 兼容旧版本: enabled -> autostart
             r["autostart"] = bool(r.pop("enabled", r.get("autostart", True)))
+        if not cfg.get("path"):              # 兼容旧版本: 补随机访问路径
+            cfg["path"] = gen_path()
+            save(cfg)
         return cfg
     user = os.environ.get("PANEL_USER", "admin")
     given = os.environ.get("PANEL_PASS")
     pw = given or secrets.token_urlsafe(9)
-    cfg = {"user": user, "pw": hash_pw(pw), "rules": []}
+    path = os.environ.get("PANEL_PATH") or gen_path()
+    if not PATH_RE.match(path):
+        raise SystemExit("PANEL_PATH 只能包含字母、数字、下划线、连字符，长度 4-64")
+    cfg = {"user": user, "pw": hash_pw(pw), "path": path, "rules": []}
     save(cfg)
     if not given:
         print(f"\n*** 初始账号: {user}   初始密码: {pw}  (登录后请在面板里修改) ***\n", flush=True)
@@ -241,7 +268,21 @@ def tail_log(n=200):
 
 # ---------- HTTP ----------
 class H(BaseHTTPRequestHandler):
-    server_version = "SocatPanel"
+    server_version = "srv"
+    sys_version = ""
+
+    def _sub(self):
+        """返回去掉随机前缀后的子路径；前缀不对返回 None"""
+        p = self.path.split("?", 1)[0]
+        base = "/" + CFG["path"]
+        if p == base:
+            return "/"
+        if p.startswith(base + "/"):
+            return p[len(base):]
+        return None
+
+    def _404(self):
+        self._send(404, "404 page not found\n", "text/plain; charset=utf-8")
 
     def log_message(self, *a):
         pass
@@ -277,14 +318,17 @@ class H(BaseHTTPRequestHandler):
         return json.loads(self.rfile.read(n) or b"{}")
 
     def do_GET(self):
-        if self.path in ("/", "/index.html"):
-            return self._send(200, PAGE, "text/html; charset=utf-8")
+        sub = self._sub()
+        if sub is None:
+            return self._404()
+        if sub in ("/", "/index.html"):
+            return self._send(200, PAGE.replace("__BASE__", "/" + CFG["path"]), "text/html; charset=utf-8")
         if not self._authed():
             return self._send(401, {"error": "未登录"})
         with LOCK:
-            if self.path == "/api/rules":
+            if sub == "/api/rules":
                 return self._send(200, {"user": CFG["user"], "rules": [public(r) for r in CFG["rules"]]})
-            if self.path == "/api/logs":
+            if sub == "/api/logs":
                 return self._send(200, {"log": tail_log()})
         self._send(404, {"error": "not found"})
 
@@ -294,17 +338,21 @@ class H(BaseHTTPRequestHandler):
 
     def _mut(self, method):
         try:
-            if self.path == "/api/login" and method == "POST":
+            sub = self._sub()
+            if sub is None:
+                return self._404()
+            base = "/" + CFG["path"]
+            if sub == "/api/login" and method == "POST":
                 return self._login()
-            if self.path == "/api/logout" and method == "POST":
+            if sub == "/api/logout" and method == "POST":
                 c = cookies.SimpleCookie(self.headers.get("Cookie", ""))
                 if c.get("sid"):
                     SESSIONS.pop(c["sid"].value, None)
-                return self._send(200, {}, extra=[("Set-Cookie", "sid=; Max-Age=0; Path=/")])
+                return self._send(200, {}, extra=[("Set-Cookie", f"sid=; Max-Age=0; Path={base}")])
             if not self._authed():
                 return self._send(401, {"error": "未登录"})
             d = self._json() if method != "DELETE" else {}
-            parts = self.path.strip("/").split("/")
+            parts = sub.strip("/").split("/")
             with LOCK:
                 if parts == ["api", "rules"] and method == "POST":
                     return self._send(200, api_add(d))
@@ -342,7 +390,7 @@ class H(BaseHTTPRequestHandler):
         tok = secrets.token_urlsafe(32)
         SESSIONS[tok] = time.time() + SESSION_TTL
         self._send(200, {}, extra=[("Set-Cookie",
-                   f"sid={tok}; HttpOnly; SameSite=Strict; Path=/; Max-Age={SESSION_TTL}")])
+                   f"sid={tok}; HttpOnly; SameSite=Strict; Path=/{CFG['path']}; Max-Age={SESSION_TTL}")])
 
 
 PAGE = r"""<!doctype html>
@@ -421,11 +469,12 @@ pre{background:var(--bg);border:1px solid var(--bd);border-radius:8px;padding:10
 </div></div>
 
 <script>
+const BASE='__BASE__';
 const $=id=>document.getElementById(id);
 const esc=s=>String(s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 let rules=[],editing=null;
 async function api(m,u,b){
-  const r=await fetch(u,{method:m,headers:{'Content-Type':'application/json'},body:b?JSON.stringify(b):undefined});
+  const r=await fetch(BASE+u,{method:m,headers:{'Content-Type':'application/json'},body:b?JSON.stringify(b):undefined});
   const j=await r.json().catch(()=>({}));
   if(r.status===401&&u!=='/api/login'){showLogin();throw new Error('未登录')}
   if(!r.ok)throw new Error(j.error||'请求失败');return j;
@@ -495,9 +544,23 @@ def main():
     ap.add_argument("--host", default="127.0.0.1", help="面板监听地址 (默认仅本机)")
     ap.add_argument("--port", type=int, default=8080)
     ap.add_argument("--init", action="store_true", help="仅初始化配置文件后退出")
+    ap.add_argument("--show-url", action="store_true", help="打印面板访问链接")
+    ap.add_argument("--reset-path", action="store_true", help="重新生成随机访问路径")
     ap.add_argument("--reset-password", action="store_true", help="重置管理员密码并打印")
     a = ap.parse_args()
     CFG = load()
+    if a.show_url:
+        print(panel_url())
+        return
+    if a.reset_path:
+        CFG["path"] = gen_path()
+        save(CFG)
+        print(panel_url())
+        return
+    if a.init or not a.reset_password:
+        if CFG.get("host") != a.host or CFG.get("port") != a.port:
+            CFG["host"], CFG["port"] = a.host, a.port
+            save(CFG)
     if a.init:
         return
     if a.reset_password:
@@ -519,7 +582,7 @@ def main():
                 except Exception as e:
                     print(f"[warn] 规则 {r['listen_port']} 启动失败: {e}", flush=True)
     srv = ThreadingHTTPServer((a.host, a.port), H)
-    print(f"面板已启动: http://{a.host}:{a.port}", flush=True)
+    print(f"面板已启动: {panel_url()}", flush=True)
     try:
         srv.serve_forever()
     except KeyboardInterrupt:
