@@ -14,7 +14,7 @@
 用 root 执行：
 
 ```bash
-bash <(curl -fsSL https://raw.githubusercontent.com/YOUR_GITHUB_USER/socat-panel/main/install.sh)
+bash <(curl -fsSL https://raw.githubusercontent.com/XlangNan/socat-panel/main/install.sh)
 ```
 
 安装结束会打印 **面板链接、账号、随机密码**，例如：

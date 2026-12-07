@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
 # socat-panel 一键安装脚本
-#   安装/升级:  bash <(curl -fsSL https://raw.githubusercontent.com/YOUR_GITHUB_USER/socat-panel/main/install.sh)
+#   安装/升级:  bash <(curl -fsSL https://raw.githubusercontent.com/XlangNan/socat-panel/main/install.sh)
 # 安装完成后，用 `socat-panel` 命令管理 (socat-panel help 查看全部)。
 # 可选环境变量:
 #   PANEL_PORT(初始端口,默认8080; 之后可在网页里改)  PANEL_HOST(默认0.0.0.0)  PANEL_USER(默认admin)
 #   PANEL_PASS(默认随机)  PANEL_PATH(访问路径，默认随机16位)
 set -euo pipefail
 
-REPO="${REPO:-YOUR_GITHUB_USER/socat-panel}"
+REPO="${REPO:-XlangNan/socat-panel}"
 BRANCH="${BRANCH:-main}"
 DIR="/opt/socat-panel"
 SVC="socat-panel"
@@ -64,7 +64,6 @@ if [ -n "$SRC_DIR" ] && [ -f "$SRC_DIR/app.py" ]; then
   say "使用本地 app.py"
   cp "$SRC_DIR/app.py" "$TMP"
 else
-  case "$REPO" in YOUR_GITHUB_USER/*) die "请先把脚本里的 YOUR_GITHUB_USER 改成你的 GitHub 用户名，或用 REPO=用户名/仓库 运行";; esac
   say "下载 app.py (${REPO}@${BRANCH})"
   curl -fsSL "https://raw.githubusercontent.com/${REPO}/${BRANCH}/app.py" -o "$TMP" || die "下载失败"
 fi
