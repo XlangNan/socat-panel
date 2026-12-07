@@ -3,7 +3,7 @@
 #   安装/升级:  bash <(curl -fsSL https://raw.githubusercontent.com/YOUR_GITHUB_USER/socat-panel/main/install.sh)
 # 安装完成后，用 `socat-panel` 命令管理 (socat-panel help 查看全部)。
 # 可选环境变量:
-#   PANEL_PORT(默认8080)  PANEL_HOST(默认0.0.0.0)  PANEL_USER(默认admin)
+#   PANEL_PORT(初始端口,默认8080; 之后可在网页里改)  PANEL_HOST(默认0.0.0.0)  PANEL_USER(默认admin)
 #   PANEL_PASS(默认随机)  PANEL_PATH(访问路径，默认随机16位)
 set -euo pipefail
 
@@ -77,11 +77,9 @@ mkdir -p "$DIR"; chmod 700 "$DIR"
 install -m 755 "$TMP" "$DIR/app.py"
 
 NEWPASS=""
-if [ ! -f "$DIR/panel.json" ]; then
-  NEWPASS="${PANEL_PASS:-$(python3 -c 'import secrets;print(secrets.token_urlsafe(9))')}"
-  PANEL_USER="$PANEL_USER" PANEL_PASS="$NEWPASS" PANEL_PATH="${PANEL_PATH:-}" \
-    python3 "$DIR/app.py" --init --host "$PANEL_HOST" --port "$PANEL_PORT"
-fi
+[ -f "$DIR/panel.json" ] || NEWPASS="${PANEL_PASS:-$(python3 -c 'import secrets;print(secrets.token_urlsafe(9))')}"
+PANEL_USER="$PANEL_USER" PANEL_PASS="$NEWPASS" PANEL_PATH="${PANEL_PATH:-}" \
+  python3 "$DIR/app.py" --init --host "$PANEL_HOST" --port "$PANEL_PORT"
 
 PY="$(command -v python3)"
 cat > "$UNIT" <<UNITEOF
@@ -93,7 +91,7 @@ Wants=network-online.target
 [Service]
 Type=simple
 WorkingDirectory=${DIR}
-ExecStart=${PY} ${DIR}/app.py --host ${PANEL_HOST} --port ${PANEL_PORT}
+ExecStart=${PY} ${DIR}/app.py
 Restart=always
 RestartSec=3
 
@@ -110,6 +108,8 @@ case "\${1:-help}" in
   url)            "\$PY" "\$DIR/app.py" --show-url ;;
   reset-path)     "\$PY" "\$DIR/app.py" --reset-path >/dev/null && systemctl restart "\$SVC" && echo "访问路径已重置，新链接:" && "\$PY" "\$DIR/app.py" --show-url ;;
   reset-password) "\$PY" "\$DIR/app.py" --reset-password && systemctl restart "\$SVC" ;;
+  port)           [ -n "\${2:-}" ] || { echo "用法: socat-panel port <端口>" >&2; exit 1; }
+                  "\$PY" "\$DIR/app.py" --set-port "\$2" && systemctl restart "\$SVC" && echo "面板端口已修改，新链接:" && "\$PY" "\$DIR/app.py" --show-url ;;
   status)         systemctl status "\$SVC" --no-pager ;;
   start|stop|restart) systemctl "\$1" "\$SVC" ;;
   logs)           journalctl -u "\$SVC" -f ;;
@@ -124,6 +124,7 @@ case "\${1:-help}" in
 用法: socat-panel <命令>
   url              显示面板访问链接 (含随机路径)
   reset-path       重新生成随机访问路径 (旧链接立即失效)
+  port <端口>      修改面板端口 (网页里也能改，打不开时用这个恢复)
   reset-password   重置管理员密码
   status|start|stop|restart   管理面板服务
   logs             查看面板运行日志
@@ -155,5 +156,6 @@ echo
 echo "    链接里的随机字符是访问路径，路径不对会直接 404，请妥善保存。"
 echo "    链接丢了？在服务器上执行:  socat-panel url"
 echo "    若服务器在 NAT/云主机后，请把链接里的 IP 换成公网 IP。"
+echo "    面板端口可在网页「账号设置」里修改，也可用:  socat-panel port <端口>"
 echo "    其它管理命令:               socat-panel help"
 [ "$PANEL_HOST" != "0.0.0.0" ] || warn "面板当前是 HTTP 明文，建议放在 HTTPS 反向代理后，或用 PANEL_HOST=127.0.0.1 配合 SSH 隧道访问"

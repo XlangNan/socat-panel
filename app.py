@@ -160,6 +160,8 @@ def find(rid):
     raise KeyError("规则不存在")
 
 def port_taken(port, bind, exclude=None):
+    if port == CFG.get("port"):
+        return True
     for r in CFG["rules"]:
         if r["id"] != exclude and r["listen_port"] == port and (
                 r["bind"] == bind or "0.0.0.0" in (r["bind"], bind)):
@@ -188,7 +190,7 @@ def api_add(d):
     for i in range(count):
         lp = lp1 + i
         if port_taken(lp, bind):
-            raise ValueError(f"监听端口 {lp} 已存在于其它规则")
+            raise ValueError(f"监听端口 {lp} 已被其它规则或面板占用")
         new.append({"id": secrets.token_hex(4), "name": name, "bind": bind,
                     "listen_port": lp, "target_host": host, "target_port": tp1 + i,
                     "autostart": bool(d.get("autostart", True))})
@@ -209,7 +211,7 @@ def api_update(rid, d):
     lp = v_port(d.get("listen_port"), "监听端口")
     tp = v_port(d.get("target_port"), "目标端口")
     if port_taken(lp, bind, exclude=rid):
-        raise ValueError(f"监听端口 {lp} 已存在于其它规则")
+        raise ValueError(f"监听端口 {lp} 已被其它规则或面板占用")
     was = running(rid)
     stop_rule(rid)
     r.update(name=(d.get("name") or "").strip()[:60], bind=bind, listen_port=lp,
@@ -254,6 +256,28 @@ def api_password(d):
     save(CFG)
     SESSIONS.clear()
     return {}
+
+SRV = None      # 当前对外服务的 HTTP server
+NEXT = None     # 改端口时预先绑定好的新 server
+
+def api_port(d):
+    global NEXT
+    p = v_port(d.get("port"), "面板端口")
+    if p == CFG.get("port"):
+        raise ValueError("与当前面板端口相同")
+    if any(r["listen_port"] == p for r in CFG["rules"]):
+        raise ValueError(f"端口 {p} 已被转发规则使用")
+    try:
+        new = ThreadingHTTPServer((CFG.get("host") or "127.0.0.1", p), H)
+    except OSError as e:
+        raise ValueError(f"端口 {p} 无法使用: {e.strerror or e}")
+    if NEXT is not None:
+        NEXT.server_close()
+    NEXT = new
+    CFG["port"] = p
+    save(CFG)
+    threading.Timer(0.4, SRV.shutdown).start()   # 先让本次响应发出去，再切换
+    return {"port": p}
 
 def tail_log(n=200):
     if not os.path.exists(LOG):
@@ -327,7 +351,8 @@ class H(BaseHTTPRequestHandler):
             return self._send(401, {"error": "未登录"})
         with LOCK:
             if sub == "/api/rules":
-                return self._send(200, {"user": CFG["user"], "rules": [public(r) for r in CFG["rules"]]})
+                return self._send(200, {"user": CFG["user"], "port": CFG.get("port"),
+                                        "rules": [public(r) for r in CFG["rules"]]})
             if sub == "/api/logs":
                 return self._send(200, {"log": tail_log()})
         self._send(404, {"error": "not found"})
@@ -356,6 +381,8 @@ class H(BaseHTTPRequestHandler):
             with LOCK:
                 if parts == ["api", "rules"] and method == "POST":
                     return self._send(200, api_add(d))
+                if parts == ["api", "port"] and method == "POST":
+                    return self._send(200, api_port(d))
                 if parts == ["api", "password"] and method == "POST":
                     return self._send(200, api_password(d))
                 if len(parts) == 3 and parts[:2] == ["api", "rules"]:
@@ -459,7 +486,12 @@ pre{background:var(--bg);border:1px solid var(--bd);border-radius:8px;padding:10
 <div><label>原密码</label><input id="p_old" type="password"></div>
 <div><label>新密码 (≥8位)</label><input id="p_new" type="password"></div>
 <div><button class="pri" onclick="chPw()">保存</button></div></div>
-<div id="pmsg" class="msg"></div></div>
+<div id="pmsg" class="msg"></div>
+<h2 style="margin-top:18px">面板端口</h2>
+<div class="grid"><div><label>面板端口 (1-65535)</label><input id="p_port" type="number" min="1" max="65535"></div>
+<div><button class="pri" onclick="chPort()">保存并跳转</button></div></div>
+<div class="hint">保存后面板立即切换到新端口并自动跳转。请先在防火墙或云安全组放行新端口；如果之后打不开，在服务器执行 socat-panel port 原端口 即可恢复。</div>
+<div id="ptmsg" class="msg"></div></div>
 
 <div class="card"><div class="top" style="margin-bottom:8px"><h2 style="margin:0">转发规则</h2><button class="sm" onclick="load()">刷新</button></div>
 <div class="tbl"><table><thead><tr><th>状态</th><th>备注</th><th>监听</th><th>目标</th><th>开机自启</th><th>操作</th></tr></thead><tbody id="rows"></tbody></table></div>
@@ -489,7 +521,7 @@ async function login(){
 $('lp').addEventListener('keydown',e=>{if(e.key==='Enter')login()});
 async function logout(){await api('POST','/api/logout',{}).catch(()=>{});showLogin()}
 async function load(){
-  try{const d=await api('GET','/api/rules');rules=d.rules;$('who').textContent=d.user;$('p_user').value=d.user;
+  try{const d=await api('GET','/api/rules');rules=d.rules;$('who').textContent=d.user;$('p_user').value=d.user;$('p_port').value=d.port;
     $('login').classList.add('hide');$('app').classList.remove('hide');render();loadLog()}
   catch(e){}
 }
@@ -532,6 +564,15 @@ async function chPw(){
   try{await api('POST','/api/password',{user:p_user.value,old:p_old.value,new:p_new.value});m.className='msg okc';m.textContent='已修改，请重新登录';setTimeout(showLogin,800)}
   catch(e){m.className='msg err';m.textContent=e.message}
 }
+async function chPort(){
+  const m=$('ptmsg');m.className='msg';m.textContent='';
+  const p=parseInt($('p_port').value,10);
+  if(!(p>=1&&p<=65535)){m.className='msg err';m.textContent='端口范围 1-65535';return}
+  if(!confirm('面板将切换到端口 '+p+' 并跳转到新地址，确定？'))return;
+  try{const r=await api('POST','/api/port',{port:p});m.className='msg okc';m.textContent='已切换，正在跳转…';
+    setTimeout(()=>{const u=new URL(location.href);u.port=r.port;location.href=u.href},1000)}
+  catch(e){m.className='msg err';m.textContent=e.message}
+}
 async function loadLog(){try{const d=await api('GET','/api/logs');$('log').textContent=d.log||'(暂无日志)'}catch(e){}}
 load();
 </script></body></html>
@@ -539,10 +580,11 @@ load();
 
 
 def main():
-    global CFG
+    global CFG, SRV, NEXT
     ap = argparse.ArgumentParser()
-    ap.add_argument("--host", default="127.0.0.1", help="面板监听地址 (默认仅本机)")
-    ap.add_argument("--port", type=int, default=8080)
+    ap.add_argument("--host", default=None, help="面板监听地址 (默认仅本机 127.0.0.1)，会保存到配置")
+    ap.add_argument("--port", type=int, default=None, help="面板端口 (默认 8080)，会保存到配置")
+    ap.add_argument("--set-port", type=int, default=None, metavar="PORT", help="修改面板端口并打印新链接")
     ap.add_argument("--init", action="store_true", help="仅初始化配置文件后退出")
     ap.add_argument("--show-url", action="store_true", help="打印面板访问链接")
     ap.add_argument("--reset-path", action="store_true", help="重新生成随机访问路径")
@@ -557,17 +599,35 @@ def main():
         save(CFG)
         print(panel_url())
         return
-    if a.init or not a.reset_password:
-        if CFG.get("host") != a.host or CFG.get("port") != a.port:
-            CFG["host"], CFG["port"] = a.host, a.port
-            save(CFG)
-    if a.init:
+    if a.set_port is not None:
+        try:
+            p = v_port(a.set_port, "端口")
+        except ValueError as e:
+            raise SystemExit(str(e))
+        if any(r["listen_port"] == p for r in CFG["rules"]):
+            raise SystemExit(f"端口 {p} 已被转发规则使用")
+        CFG["port"] = p
+        save(CFG)
+        print(panel_url())
         return
     if a.reset_password:
         pw = secrets.token_urlsafe(9)
         CFG["pw"] = hash_pw(pw)
         save(CFG)
         print(f"账号: {CFG['user']}\n新密码: {pw}")
+        return
+    changed = False
+    if a.host and CFG.get("host") != a.host:
+        CFG["host"], changed = a.host, True
+    if a.port and CFG.get("port") != a.port:
+        CFG["port"], changed = a.port, True
+    if not CFG.get("host"):
+        CFG["host"], changed = "127.0.0.1", True
+    if not CFG.get("port"):
+        CFG["port"], changed = 8080, True
+    if changed:
+        save(CFG)
+    if a.init:
         return
     atexit.register(stop_all)
     def _term(*_):
@@ -581,13 +641,18 @@ def main():
                     start_rule(r)
                 except Exception as e:
                     print(f"[warn] 规则 {r['listen_port']} 启动失败: {e}", flush=True)
-    srv = ThreadingHTTPServer((a.host, a.port), H)
+    SRV = ThreadingHTTPServer((CFG["host"], CFG["port"]), H)
     print(f"面板已启动: {panel_url()}", flush=True)
     try:
-        srv.serve_forever()
+        while True:
+            SRV.serve_forever()
+            SRV.server_close()
+            if NEXT is None:
+                break
+            SRV, NEXT = NEXT, None
+            print(f"面板端口已切换: {panel_url()}", flush=True)
     except KeyboardInterrupt:
         pass
-
 
 if __name__ == "__main__":
     main()
